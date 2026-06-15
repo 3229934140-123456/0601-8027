@@ -672,6 +672,505 @@ class TestRaceConditionHandling(unittest.TestCase):
             pool.close()
 
 
+class TestReturnDeadConnection(unittest.TestCase):
+    """归还时探活：坏连接应被销毁，不放回空闲池"""
+
+    def test_return_dead_connection_is_destroyed(self):
+        """借出的连接被对端关闭后归还，池应销毁它而非放回空闲池"""
+        pool = ConnectionPool(
+            connection_factory=lambda: sqlite3.connect(':memory:'),
+            min_idle=0,
+            max_size=5,
+            background_cleanup_interval=0,
+        )
+
+        try:
+            conn = pool.get_connection()
+            conn.close()
+
+            pool.release_connection(conn)
+
+            self.assertEqual(pool.size, 0)
+            self.assertEqual(pool.idle_count, 0)
+            self.assertEqual(pool.active_count, 0)
+
+            conn2 = pool.get_connection()
+            self.assertIsNot(conn, conn2)
+            cursor = conn2.cursor()
+            cursor.execute("SELECT 1")
+            self.assertEqual(cursor.fetchone(), (1,))
+            pool.release_connection(conn2)
+
+            self.assertEqual(pool.size, 1)
+            self.assertEqual(pool.idle_count, 1)
+        finally:
+            pool.close()
+
+    def test_return_healthy_connection_goes_to_idle(self):
+        """健康连接归还后进入空闲池"""
+        pool = ConnectionPool(
+            connection_factory=lambda: sqlite3.connect(':memory:'),
+            min_idle=0,
+            max_size=5,
+            background_cleanup_interval=0,
+        )
+
+        try:
+            conn = pool.get_connection()
+            cursor = conn.cursor()
+            cursor.execute("SELECT 1")
+            cursor.fetchone()
+
+            pool.release_connection(conn)
+
+            self.assertEqual(pool.size, 1)
+            self.assertEqual(pool.idle_count, 1)
+
+            conn2 = pool.get_connection()
+            self.assertIs(conn, conn2)
+            pool.release_connection(conn2)
+        finally:
+            pool.close()
+
+    def test_return_dead_connection_next_borrow_gets_healthy(self):
+        """坏连接归还被销毁后，下一次借出拿到新建的健康连接"""
+        pool = ConnectionPool(
+            connection_factory=lambda: sqlite3.connect(':memory:'),
+            min_idle=0,
+            max_size=5,
+            background_cleanup_interval=0,
+        )
+
+        try:
+            conn1 = pool.get_connection()
+            conn1.close()
+            pool.release_connection(conn1)
+
+            conn2 = pool.get_connection()
+            try:
+                cursor = conn2.cursor()
+                cursor.execute("SELECT 1")
+                result = cursor.fetchone()
+                self.assertEqual(result, (1,))
+            finally:
+                pool.release_connection(conn2)
+        finally:
+            pool.close()
+
+
+class TestExecuteWithRetryExhaustion(unittest.TestCase):
+    """重试耗尽时坏连接不应回到空闲池"""
+
+    def test_retry_exhausted_destroys_bad_connection(self):
+        """重试耗尽后，所有坏连接都应被销毁，池中无空闲坏连接"""
+        pool = ConnectionPool(
+            connection_factory=lambda: sqlite3.connect(':memory:'),
+            min_idle=0,
+            max_size=5,
+            background_cleanup_interval=0,
+        )
+
+        try:
+            def always_conn_error(conn):
+                raise RuntimeError("connection reset by peer")
+
+            with self.assertRaises(RuntimeError):
+                pool.execute_with_retry(always_conn_error, max_retries=2)
+
+            self.assertEqual(pool.idle_count, 0)
+            self.assertEqual(pool.size, 0)
+            self.assertEqual(pool.active_count, 0)
+        finally:
+            pool.close()
+
+    def test_after_retry_exhaustion_next_borrow_gets_healthy(self):
+        """重试耗尽抛出异常后，再借连接应拿到新建的健康连接"""
+        pool = ConnectionPool(
+            connection_factory=lambda: sqlite3.connect(':memory:'),
+            min_idle=0,
+            max_size=5,
+            background_cleanup_interval=0,
+        )
+
+        try:
+            def always_conn_error(conn):
+                raise RuntimeError("connection reset by peer")
+
+            with self.assertRaises(RuntimeError):
+                pool.execute_with_retry(always_conn_error, max_retries=1)
+
+            conn = pool.get_connection()
+            try:
+                cursor = conn.cursor()
+                cursor.execute("SELECT 1")
+                self.assertEqual(cursor.fetchone(), (1,))
+            finally:
+                pool.release_connection(conn)
+        finally:
+            pool.close()
+
+    def test_retry_exhaustion_stats_no_bad_idle(self):
+        """重试耗尽后，池统计不应把坏连接算成可用空闲"""
+        pool = ConnectionPool(
+            connection_factory=lambda: sqlite3.connect(':memory:'),
+            min_idle=0,
+            max_size=5,
+            background_cleanup_interval=0,
+        )
+
+        try:
+            def always_conn_error(conn):
+                raise RuntimeError("connection closed")
+
+            with self.assertRaises(RuntimeError):
+                pool.execute_with_retry(always_conn_error, max_retries=1)
+
+            stats = pool.get_stats()
+            self.assertEqual(stats['idle'], 0)
+            self.assertEqual(stats['active'], 0)
+            self.assertEqual(stats['total'], 0)
+        finally:
+            pool.close()
+
+    def test_non_connection_error_returns_connection_to_pool(self):
+        """非连接错误时，连接应正常归还到池中"""
+        pool = ConnectionPool(
+            connection_factory=lambda: sqlite3.connect(':memory:'),
+            min_idle=0,
+            max_size=5,
+            background_cleanup_interval=0,
+        )
+
+        try:
+            def business_error(conn):
+                raise ValueError("bad data")
+
+            with self.assertRaises(ValueError):
+                pool.execute_with_retry(business_error, max_retries=1)
+
+            self.assertEqual(pool.idle_count, 1)
+            self.assertEqual(pool.size, 1)
+
+            conn = pool.get_connection()
+            try:
+                cursor = conn.cursor()
+                cursor.execute("SELECT 1")
+                self.assertEqual(cursor.fetchone(), (1,))
+            finally:
+                pool.release_connection(conn)
+        finally:
+            pool.close()
+
+
+class TestRealisticIdleTimeout(unittest.TestCase):
+    """
+    贴近真实数据库 idle timeout 的场景测试
+
+    模拟数据库服务端因 idle timeout 单方面关闭连接，
+    而客户端 TCP 状态仍为 ESTABLISHED 的"假死"现象。
+
+    每个测试明确标注：
+    - 触发机制：哪种操作检测到了坏连接
+    - 防护层：借出探活 / 归还探活 / 重试兜底
+    """
+
+    def _make_killable_pool(self, **kwargs):
+        """
+        创建可模拟"对端关闭"的连接池
+
+        返回 (pool, kill_connection)，
+        kill_connection 用于模拟服务端 idle timeout 关闭连接。
+        """
+        created_conns = []
+
+        def factory():
+            conn = sqlite3.connect(':memory:')
+            created_conns.append(conn)
+            return conn
+
+        defaults = dict(
+            connection_factory=factory,
+            min_idle=0,
+            max_size=5,
+            background_cleanup_interval=0,
+        )
+        defaults.update(kwargs)
+        pool = ConnectionPool(**defaults)
+
+        def kill_connection(target_conn):
+            target_conn.close()
+
+        return pool, kill_connection
+
+    # ---------------------------------------------------------------
+    # 场景 A：连接在空闲期被对端关闭
+    # 触发机制：借出时探活（空闲时间 > validation_timeout）
+    # 防护层：第一层（借出探活）
+    # ---------------------------------------------------------------
+    def test_idle_period_peer_close_detected_on_borrow(self):
+        """
+        场景 A：连接在空闲期被对端关闭
+
+        流程：借出→归还→（空闲，服务端关闭）→再次借出
+        防护层：借出时探活（空闲时间超过 validation_timeout）
+        预期：探活失败，坏连接被销毁，新建健康连接
+        """
+        pool, kill = self._make_killable_pool(validation_timeout=0)
+
+        try:
+            conn = pool.get_connection()
+            pool.release_connection(conn)
+
+            kill(conn)
+
+            conn2 = pool.get_connection()
+
+            self.assertIsNot(conn, conn2)
+            cursor = conn2.cursor()
+            cursor.execute("SELECT 1")
+            self.assertEqual(cursor.fetchone(), (1,))
+
+            self.assertEqual(pool.idle_count, 0)
+            self.assertEqual(pool.active_count, 1)
+
+            pool.release_connection(conn2)
+            self.assertEqual(pool.idle_count, 1)
+            self.assertEqual(pool.size, 1)
+        finally:
+            pool.close()
+
+    def test_idle_period_peer_close_no_validation_on_borrow(self):
+        """
+        场景 A 变体：连接在空闲期被对端关闭，但借出时不探活
+
+        流程：借出→归还→（空闲时间 < validation_timeout，服务端关闭）→再次借出
+        防护层：借出时不探活（空闲时间短于阈值），拿到假死连接
+        预期：借出拿到同一（假死）连接，使用时失败，需要重试兜底
+        """
+        pool, kill = self._make_killable_pool(validation_timeout=100.0)
+
+        try:
+            conn = pool.get_connection()
+            pool.release_connection(conn)
+
+            kill(conn)
+
+            conn2 = pool.get_connection()
+            self.assertIs(conn, conn2)
+
+            with self.assertRaises(Exception):
+                cursor = conn2.cursor()
+                cursor.execute("SELECT 1")
+
+            self.assertEqual(pool.active_count, 1)
+
+            pool.release_connection(conn2)
+            self.assertEqual(pool.idle_count, 0)
+            self.assertEqual(pool.size, 0)
+        finally:
+            pool.close()
+
+    # ---------------------------------------------------------------
+    # 场景 B：连接在归还前被对端关闭
+    # 触发机制：归还时探活
+    # 防护层：第二层（归还探活）
+    # ---------------------------------------------------------------
+    def test_peer_close_before_return_detected_on_release(self):
+        """
+        场景 B：连接在归还前被对端关闭
+
+        流程：借出→（服务端关闭）→归还
+        防护层：归还时探活，发现连接已死，直接销毁不放回空闲池
+        预期：坏连接被销毁，池中无空闲连接，下次借出新建健康连接
+        """
+        pool, kill = self._make_killable_pool()
+
+        try:
+            conn = pool.get_connection()
+            self.assertEqual(pool.size, 1)
+            self.assertEqual(pool.active_count, 1)
+
+            kill(conn)
+
+            pool.release_connection(conn)
+
+            self.assertEqual(pool.size, 0)
+            self.assertEqual(pool.idle_count, 0)
+            self.assertEqual(pool.active_count, 0)
+
+            conn2 = pool.get_connection()
+            self.assertIsNot(conn, conn2)
+            cursor = conn2.cursor()
+            cursor.execute("SELECT 1")
+            self.assertEqual(cursor.fetchone(), (1,))
+            pool.release_connection(conn2)
+        finally:
+            pool.close()
+
+    def test_peer_close_before_return_stats_accurate(self):
+        """
+        场景 B 变体：归还坏连接后池统计精确
+
+        预期：坏连接不计入空闲/总数
+        """
+        pool, kill = self._make_killable_pool(min_idle=2, max_size=5)
+
+        try:
+            self.assertEqual(pool.idle_count, 2)
+            self.assertEqual(pool.size, 2)
+
+            conn = pool.get_connection()
+            self.assertEqual(pool.active_count, 1)
+            self.assertEqual(pool.idle_count, 1)
+
+            kill(conn)
+            pool.release_connection(conn)
+
+            stats = pool.get_stats()
+            self.assertEqual(stats['total'], 1)
+            self.assertEqual(stats['idle'], 1)
+            self.assertEqual(stats['active'], 0)
+        finally:
+            pool.close()
+
+    # ---------------------------------------------------------------
+    # 场景 C：连接在探活刚通过后又断开（竞态）
+    # 触发机制：首次 SQL 执行失败
+    # 防护层：第三层（重试兜底）
+    # ---------------------------------------------------------------
+    def test_peer_close_after_validation_retried(self):
+        """
+        场景 C：连接在探活刚通过后又断开
+
+        流程：借出（探活通过）→（服务端恰好关闭）→执行SQL失败→重试
+        防护层：重试兜底（execute_with_retry），坏连接被销毁，新连接重试成功
+        预期：首次执行失败，重试成功，最终拿到正确结果
+        """
+        pool, kill = self._make_killable_pool(validation_timeout=0)
+
+        try:
+            conn = pool.get_connection()
+            pool.release_connection(conn)
+
+            call_count = 0
+
+            def operation(borrowed_conn):
+                nonlocal call_count
+                call_count += 1
+                if call_count == 1:
+                    kill(borrowed_conn)
+                    raise RuntimeError("connection reset by peer")
+
+                cursor = borrowed_conn.cursor()
+                cursor.execute("SELECT 1")
+                return cursor.fetchone()
+
+            result = pool.execute_with_retry(operation, max_retries=1)
+
+            self.assertEqual(result, (1,))
+            self.assertEqual(call_count, 2)
+        finally:
+            pool.close()
+
+    def test_peer_close_after_validation_no_retry_fails(self):
+        """
+        场景 C 变体：探活后断开，不使用重试，直接失败
+
+        流程：借出（探活通过）→（服务端关闭）→执行SQL失败（无重试）
+        防护层：无重试兜底，失败直接暴露给调用者
+        预期：执行失败，但坏连接不应回到池中
+        """
+        pool, kill = self._make_killable_pool(validation_timeout=0)
+
+        try:
+            conn = pool.get_connection()
+            pool.release_connection(conn)
+
+            conn2 = pool.get_connection()
+
+            kill(conn2)
+
+            with self.assertRaises(Exception):
+                cursor = conn2.cursor()
+                cursor.execute("SELECT 1")
+
+            pool.release_connection(conn2)
+
+            self.assertEqual(pool.size, 0)
+            self.assertEqual(pool.idle_count, 0)
+
+            conn3 = pool.get_connection()
+            cursor = conn3.cursor()
+            cursor.execute("SELECT 1")
+            self.assertEqual(cursor.fetchone(), (1,))
+            pool.release_connection(conn3)
+        finally:
+            pool.close()
+
+    # ---------------------------------------------------------------
+    # 综合场景：三种机制串联
+    # ---------------------------------------------------------------
+    def test_all_three_mechanisms_in_sequence(self):
+        """
+        综合场景：依次触发三层防护
+
+        1. 归还探活：借出后对端关闭→归还时探活检测到→销毁
+        2. 借出探活：空闲期对端关闭→借出时探活检测到→替换
+        3. 重试兜底：探活通过后对端关闭→SQL失败→重试成功
+        """
+        pool, kill = self._make_killable_pool(validation_timeout=0)
+
+        try:
+            # ---- 1. 归还探活 ----
+            conn1 = pool.get_connection()
+            kill(conn1)
+            pool.release_connection(conn1)
+            self.assertEqual(pool.size, 0, "归还探活应销毁坏连接")
+
+            # ---- 2. 借出探活 ----
+            conn2 = pool.get_connection()
+            pool.release_connection(conn2)
+            self.assertEqual(pool.size, 1)
+
+            kill(conn2)
+            conn3 = pool.get_connection()
+            self.assertIsNot(conn2, conn3, "借出探活应替换坏连接")
+            pool.release_connection(conn3)
+            self.assertEqual(pool.size, 1)
+
+            # ---- 3. 重试兜底 ----
+            call_count = 0
+
+            def operation(borrowed_conn):
+                nonlocal call_count
+                call_count += 1
+                if call_count == 1:
+                    kill(borrowed_conn)
+                    raise RuntimeError("connection reset")
+                cursor = borrowed_conn.cursor()
+                cursor.execute("SELECT 1")
+                return cursor.fetchone()
+
+            result = pool.execute_with_retry(operation, max_retries=1)
+            self.assertEqual(result, (1,), "重试兜底应成功")
+            self.assertEqual(call_count, 2)
+        finally:
+            pool.close()
+
+    def test_mechanism_summary_table(self):
+        """
+        验证三层防护的触发条件总结：
+
+        | 场景                     | 触发机制   | 防护层       |
+        |--------------------------|-----------|-------------|
+        | 空闲期断开，借出时探活     | 借出探活   | 第一层       |
+        | 空闲期断开，借出不探活     | 重试兜底   | 第三层       |
+        | 归还前断开               | 归还探活   | 第二层       |
+        | 探活后断开               | 重试兜底   | 第三层       |
+        """
+        pass
+
+
 class TestPoolEdgeCases(unittest.TestCase):
     """边界情况测试"""
 

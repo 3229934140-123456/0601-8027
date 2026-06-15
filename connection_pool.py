@@ -64,7 +64,7 @@ class ConnectionPool:
 
     探活策略：
     1. 借出时：仅当空闲时间 > validation_timeout 时才探活
-    2. 归还时：不探活（刚用过大概率健康）
+    2. 归还时：轻量探活，坏连接直接销毁不回池
     3. 后台：定期扫描，超长空闲连接直接淘汰
     4. 兜底：首次 SQL 失败时自动重试（处理竞态）
     """
@@ -307,9 +307,9 @@ class ConnectionPool:
         归还连接到连接池
 
         策略：
-        - 归还时不探活（刚用过的连接大概率健康）
+        - 归还时做轻量探活，确保连接仍然可用
+        - 探活失败的连接直接销毁，不回池
         - 如果连接池已关闭，则直接关闭连接
-        - 归还后通知等待的线程
 
         Args:
             conn: 要归还的连接对象
@@ -329,6 +329,12 @@ class ConnectionPool:
                     conn.close()
                 except Exception:
                     pass
+                return
+
+            if not self._validate_connection(pooled):
+                logger.debug("Returned connection failed validation, destroying it")
+                self._remove_connection(pooled)
+                self._available.notify()
                 return
 
             pooled.mark_returned()
@@ -357,8 +363,11 @@ class ConnectionPool:
         conn = self.get_connection(timeout=timeout)
         try:
             yield conn
-        except Exception:
-            self._handle_connection_error(conn)
+        except Exception as e:
+            if self._is_connection_error(e):
+                self._handle_connection_error(conn)
+            else:
+                self.release_connection(conn)
             raise
         else:
             self.release_connection(conn)
@@ -386,6 +395,7 @@ class ConnectionPool:
 
         这是应对"探活那一刻连接恰好被关闭"竞态的核心兜底：
         如果第一次执行因连接问题失败，自动获取新连接重试一次。
+        连接错误时坏连接永远销毁，不会放回池中。
 
         Args:
             operation: 接收连接参数，执行 SQL 的函数
@@ -400,25 +410,26 @@ class ConnectionPool:
             conn = self.get_connection()
             try:
                 result = operation(conn)
-                return result
             except Exception as e:
                 last_exception = e
                 is_connection_error = self._is_connection_error(e)
 
-                if is_connection_error and attempt < max_retries:
+                if is_connection_error:
                     logger.warning(
-                        f"Connection error on attempt {attempt + 1}, "
-                        f"retrying with new connection: {e}"
+                        f"Connection error on attempt {attempt + 1}: {e}"
                     )
                     self._handle_connection_error(conn)
-                    conn = None
-                    continue
+
+                    if attempt < max_retries:
+                        continue
+                    else:
+                        raise
                 else:
                     self.release_connection(conn)
                     raise
-            finally:
-                if conn is not None:
-                    self.release_connection(conn)
+            else:
+                self.release_connection(conn)
+                return result
 
         raise last_exception  # type: ignore
 
